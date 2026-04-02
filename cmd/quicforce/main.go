@@ -26,6 +26,7 @@ import (
 	workers      = flag.Int("t", 10, "Number of concurrent workers")
 	discardBody  = flag.Bool("discard-body", true, "Discard response body")
 	timeout      = flag.Duration("timeout", 10*time.Second, "Request timeout")
+	pinIP        = flag.Bool("pin-ip", false, "Resolve once and use the first IP for all subsequent requests")
 	)
 
 	func main() {
@@ -38,7 +39,7 @@ import (
 	}
 
 	client := quicforce.NewClient()
-
+	client.PinToFirstIP = *pinIP
 
 	var payloads []string
 	if *wordlist != "" {

@@ -13,10 +13,13 @@ import (
 )
 
 type Client struct {
-	h3Transport *http3.Transport
-	conns       map[string]*http3.ClientConn
-	transports  map[string]*quic.Transport
-	mu          sync.Mutex
+	h3Transport  *http3.Transport
+	conns        map[string]*http3.ClientConn
+	transports   map[string]*quic.Transport
+	dnsCache     map[string]*net.UDPAddr
+	pinnedAddr   *net.UDPAddr // Global pinned address for the session
+	PinToFirstIP bool         // Option to use the first resolved IP for everything
+	mu           sync.Mutex
 }
 
 func NewClient() *Client {
@@ -30,21 +33,51 @@ func NewClient() *Client {
 		},
 		conns:      make(map[string]*http3.ClientConn),
 		transports: make(map[string]*quic.Transport),
+		dnsCache:   make(map[string]*net.UDPAddr),
 	}
 }
 
-func (c *Client) getConn(ctx context.Context, hostname string, addr string) (*http3.ClientConn, error) {
+func (c *Client) resolveOnce(addr string) (*net.UDPAddr, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	connKey := addr
-	if conn, ok := c.conns[connKey]; ok {
-		return conn, nil
+	// If PinToFirstIP is enabled and we already have a pinned address, return it
+	if c.PinToFirstIP && c.pinnedAddr != nil {
+		return c.pinnedAddr, nil
+	}
+
+	if resolved, ok := c.dnsCache[addr]; ok {
+		return resolved, nil
 	}
 
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
+	}
+
+	c.dnsCache[addr] = udpAddr
+
+	// If this is the first resolution and pinning is enabled, save it
+	if c.PinToFirstIP && c.pinnedAddr == nil {
+		c.pinnedAddr = udpAddr
+	}
+
+	return udpAddr, nil
+}
+
+func (c *Client) getConn(ctx context.Context, hostname string, addr string) (*http3.ClientConn, error) {
+	udpAddr, err := c.resolveOnce(addr)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// We still key connections by the actual IP+Port we're talking to
+	connKey := udpAddr.String()
+	if conn, ok := c.conns[connKey]; ok {
+		return conn, nil
 	}
 
 	rIP := udpAddr.IP.String()
@@ -101,12 +134,11 @@ func (c *Client) Do(ctx context.Context, opts RequestOptions) (*http.Response, e
 	hostname := req.URL.Hostname()
 	addr := opts.RemoteAddr
 	if addr == "" {
-		addr = hostname + ":443"
-		if req.URL.Port() != "" {
-			addr = hostname + ":" + req.URL.Port()
+		port := req.URL.Port()
+		if port == "" {
+			port = "443"
 		}
-	} else if !hasPort(addr) {
-		addr = addr + ":443"
+		addr = net.JoinHostPort(hostname, port)
 	}
 
 	conn, err := c.getConn(ctx, hostname, addr)
@@ -116,9 +148,11 @@ func (c *Client) Do(ctx context.Context, opts RequestOptions) (*http.Response, e
 
 	str, err := conn.OpenRequestStream(ctx)
 	if err != nil {
+		udpAddr, _ := c.resolveOnce(addr)
 		c.mu.Lock()
-		delete(c.conns, addr)
+		delete(c.conns, udpAddr.String())
 		c.mu.Unlock()
+		
 		conn, err = c.getConn(ctx, hostname, addr)
 		if err != nil {
 			return nil, err
@@ -174,9 +208,4 @@ func (c *Client) Put(ctx context.Context, url string, headers http.Header, body 
 
 func (c *Client) Patch(ctx context.Context, url string, headers http.Header, body io.Reader, discardBody bool) (*http.Response, error) {
 	return c.Do(ctx, RequestOptions{Method: "PATCH", URL: url, Headers: headers, Body: body, DiscardBody: discardBody})
-}
-
-func hasPort(s string) bool {
-	_, _, err := net.SplitHostPort(s)
-	return err == nil
 }
